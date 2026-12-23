@@ -33,6 +33,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdatomic.h>
 
 // ---------------------------------------------------------------------------
@@ -188,11 +189,18 @@ __attribute__((constructor)) static void ma_replace_idle_waits(void) {
 
 static double gScale = 0;
 
+// Panel pixels per UIKit point: nativeScale, not scale. They differ where
+// UIKit lays out wider than the panel and scales the frame down: the 12 mini
+// and 13 mini draw 375 points at scale 3.0 on a 1080-pixel panel (nativeScale
+// 2.88), and so does Display Zoom. The daemon turns these pixels into points
+// with lockdown's screen, which is the panel's, so with scale the tree came
+// out 375/360 too large and a tap at a row's center hit the row below (iPhone
+// 13 mini, iOS 18.7.2, 2026-12-23).
 double ma_screen_scale(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     ma_on_main(^{
-      gScale = UIScreen.mainScreen.scale;
+      gScale = UIScreen.mainScreen.nativeScale;
     });
   });
   return gScale;
@@ -303,11 +311,21 @@ static NSDictionary<NSString *, id> *ma_attribute_numbers(void) {
   return numbers;
 }
 
+// Whether a number can go into JSON: NSJSONSerialization throws
+// NSInvalidArgumentException ("Invalid number value (NaN) in JSON write") on a
+// NaN or an infinity and loses the whole tree. Compose Multiplatform's
+// accessibility elements report such frames, for an element laid out off
+// screen or not measured yet (the bilibili app's home feed, iPhone 13 mini,
+// 2026-12-23).
+static BOOL ma_finite(NSNumber *n) {
+  return [n isKindOfClass:NSNumber.class] && isfinite(n.doubleValue);
+}
+
 // A {X, Y} dictionary as [x, y], nil for the X a non-scrolling element has.
 static NSArray *ma_point(id value) {
   if (![value isKindOfClass:NSDictionary.class]) return nil;
   NSNumber *x = value[@"X"], *y = value[@"Y"];
-  if (![x isKindOfClass:NSNumber.class] || ![y isKindOfClass:NSNumber.class]) return nil;
+  if (!ma_finite(x) || !ma_finite(y)) return nil;
   if (x.longLongValue == INT_MAX) return nil;
   return @[ x, y ];
 }
@@ -318,10 +336,19 @@ static NSArray *ma_rect(id value) {
   NSArray *keys = @[ @"X", @"Y", @"Width", @"Height" ];
   NSMutableArray *rect = [NSMutableArray arrayWithCapacity:4];
   for (NSString *key in keys) {
-    if (![value[key] isKindOfClass:NSNumber.class]) return nil;
+    if (!ma_finite(value[key])) return nil;
     [rect addObject:value[key]];
   }
   return rect;
+}
+
+// A frame as [x, y, width, height], nil when a number is not finite: the
+// node then has no "f", which src/xctree.rs reads as no frame.
+static NSArray *ma_frame(CGRect f) {
+  if (!isfinite(f.origin.x) || !isfinite(f.origin.y) || !isfinite(f.size.width) || !isfinite(f.size.height)) {
+    return nil;
+  }
+  return @[ @(f.origin.x), @(f.origin.y), @(f.size.width), @(f.size.height) ];
 }
 
 // One node of the snapshot as src/xctree.rs reads it: {"t": elementType,
@@ -336,8 +363,8 @@ static NSDictionary *ma_node(id<XCUIElementSnapshot> snap, NSDictionary<NSString
   if ([(id)snap respondsToSelector:@selector(traits)]) {
     d[@"tr"] = @(((unsigned long long (*)(id, SEL))objc_msgSend)(snap, @selector(traits)));
   }
-  CGRect f = snap.frame;
-  d[@"f"] = @[ @(f.origin.x), @(f.origin.y), @(f.size.width), @(f.size.height) ];
+  NSArray *frame = ma_frame(snap.frame);
+  if (frame) d[@"f"] = frame;
   if (snap.identifier.length) d[@"i"] = snap.identifier;
   if (snap.label.length) d[@"l"] = snap.label;
   id v = snap.value;
